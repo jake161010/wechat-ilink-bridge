@@ -35,6 +35,10 @@ SESSION_FILE = DATA / "session.json"
 QR_STATE_FILE = DATA / "qr_state.json"
 INBOX_FILE = DATA / "inbox.jsonl"
 CURSOR_FILE = DATA / "cursor.json"
+SEEN_FILE = DATA / "seen_ids.json"
+INBOX_MAX_BYTES = 5 * 1024 * 1024
+SEEN_MAX = 2000
+TEXT_CHUNK = 1500
 LOG_FILE = DATA / "gateway.log"
 ATTACH_DIR = DATA / "attachments"
 
@@ -293,9 +297,32 @@ def download_media(att: dict, msg_id: str) -> dict | None:
         return {"kind": kind, "filename": None, "localPath": None, "error": str(e)}
 
 
+def load_seen() -> list[str]:
+    if SEEN_FILE.exists():
+        try:
+            return json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def rotate_inbox() -> None:
+    """inbox 超过上限时归档为 inbox.<时间戳>.jsonl，避免无限增长。"""
+    try:
+        if INBOX_FILE.exists() and INBOX_FILE.stat().st_size > INBOX_MAX_BYTES:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            INBOX_FILE.replace(DATA / f"inbox.{stamp}.jsonl")
+            log("inbox rotated")
+    except Exception as e:
+        log(f"inbox rotate failed: {e}")
+
+
 def cmd_poll(_args) -> None:
     session = load_session()
     owner = session.get("owner_user_id", "")
+    seen = load_seen()
+    seen_set = set(seen)
+    rotate_inbox()
     cursor = ""
     if CURSOR_FILE.exists():
         cursor = json.loads(CURSOR_FILE.read_text()).get("get_updates_buf", "")
@@ -342,6 +369,14 @@ def cmd_poll(_args) -> None:
                 log("owner bound from first message")
             msg_id = str(msg.get("message_id") or msg.get("client_id")
                          or uuid.uuid4().hex)
+            if msg_id in seen_set:  # 崩溃重拉去重，同一条只入队一次
+                continue
+            seen.append(msg_id)
+            seen_set.add(msg_id)
+            if len(seen) > SEEN_MAX:
+                seen = seen[-SEEN_MAX:]
+                seen_set = set(seen)
+            save_private_json(SEEN_FILE, seen)
             content, atts = extract_text(msg)
             saved_atts = [download_media(a, msg_id) for a in atts]
             record = {
@@ -396,13 +431,42 @@ def send_text(session: dict, to_user: str, text: str,
     return resp
 
 
+def chunk_text(text: str, limit: int = TEXT_CHUNK) -> list[str]:
+    """长文本按段落边界切段，每段不超过 limit 字。"""
+    if len(text) <= limit:
+        return [text]
+    chunks, cur = [], ""
+    for para in text.split("\n"):
+        piece = para if not cur else cur + "\n" + para
+        if len(piece) <= limit:
+            cur = piece
+            continue
+        if cur:
+            chunks.append(cur)
+        while len(para) > limit:
+            chunks.append(para[:limit])
+            para = para[limit:]
+        cur = para
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def cmd_send(args) -> None:
     session = load_session()
     to_user = args.to or session.get("owner_user_id", "")
     if not to_user:
         sys.exit("no recipient; owner not bound yet")
-    send_text(session, to_user, args.text, args.context_token or "")
-    print(json.dumps({"ok": True, "to": to_user,
+    text = args.text
+    if text is None or text == "-":
+        text = sys.stdin.read()
+    if not text.strip():
+        sys.exit("empty text")
+    chunks = chunk_text(text)
+    for i, chunk in enumerate(chunks, 1):
+        body = chunk if len(chunks) == 1 else f"（{i}/{len(chunks)}）\n{chunk}"
+        send_text(session, to_user, body, args.context_token or "")
+    print(json.dumps({"ok": True, "to": to_user, "chunks": len(chunks),
                       "timestamp": datetime.now(timezone.utc).isoformat()}))
 
 
@@ -485,18 +549,32 @@ def cmd_send_file(args) -> None:
     print(json.dumps({"ok": True, "file": path.name}))
 
 
-def cmd_health(_args) -> None:
+def cmd_health(args) -> None:
     if not SESSION_FILE.exists():
         print("NO_SESSION")
         return
     s = load_session()
-    print(json.dumps({
+    result = {
         "has_token": bool(s.get("bot_token")),
         "bot_id_set": bool(s.get("ilink_bot_id")),
         "owner_bound": bool(s.get("owner_user_id")),
         "baseurl": api_base(s),
         "session_mode": oct(SESSION_FILE.stat().st_mode & 0o777),
-    }))
+    }
+    if args.probe:
+        # 主动探测 token 是否还有效（getconfig），过期时明确报 TOKEN_EXPIRED
+        try:
+            cfg = bot_post(s, "/ilink/bot/getconfig",
+                           {"ilink_user_id": s.get("owner_user_id", "")},
+                           timeout=15)
+            result["probe_ret"] = cfg.get("ret")
+            result["token_valid"] = cfg.get("ret") in (0, None)
+            if not result["token_valid"]:
+                result["verdict"] = "TOKEN_EXPIRED"
+        except Exception as e:
+            result["token_valid"] = False
+            result["probe_error"] = str(e)
+    print(json.dumps(result))
 
 
 def main() -> None:
@@ -507,7 +585,7 @@ def main() -> None:
     lp.add_argument("seconds", nargs="?", type=int, default=600)
     sub.add_parser("poll")
     sp = sub.add_parser("send")
-    sp.add_argument("--text", required=True)
+    sp.add_argument("--text", help="文本内容；省略或传 - 时从 stdin 读取，长文本自动分段")
     sp.add_argument("--to")
     sp.add_argument("--context-token")
     tp = sub.add_parser("typing")
@@ -516,7 +594,9 @@ def main() -> None:
     fp.add_argument("--file", required=True)
     fp.add_argument("--to")
     fp.add_argument("--context-token")
-    sub.add_parser("health")
+    hp = sub.add_parser("health")
+    hp.add_argument("--probe", action="store_true",
+                    help="主动探测 token 是否有效，过期报 TOKEN_EXPIRED")
     args = p.parse_args()
     {
         "qrcode": cmd_qrcode, "login": cmd_login, "poll": cmd_poll,
