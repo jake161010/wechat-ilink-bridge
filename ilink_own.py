@@ -568,9 +568,16 @@ def cmd_health(args) -> None:
                            {"ilink_user_id": s.get("owner_user_id", "")},
                            timeout=15)
             result["probe_ret"] = cfg.get("ret")
-            result["token_valid"] = cfg.get("ret") in (0, None)
-            if not result["token_valid"]:
+            # 实测：无 context_token 时 getconfig 返回 ret=-4，属参数问题非过期；
+            # 只有 -14（会话暂停/失效）才判定 TOKEN_EXPIRED，其余如实报 ret。
+            if cfg.get("ret") in (0, None):
+                result["token_valid"] = True
+            elif cfg.get("ret") == -14 or cfg.get("errcode") == -14:
+                result["token_valid"] = False
                 result["verdict"] = "TOKEN_EXPIRED"
+            else:
+                result["token_valid"] = None
+                result["verdict"] = "PROBE_INCONCLUSIVE"
         except Exception as e:
             result["token_valid"] = False
             result["probe_error"] = str(e)
