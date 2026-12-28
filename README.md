@@ -1,6 +1,19 @@
 # wechat-ilink-bridge（微信 iLink 桥）
 
-自研微信 ClawBot / iLink 桥，基于 iLink 协议从零实现。
+自研微信 ClawBot / iLink 桥，基于 iLink 协议从零实现。MIT 开源。
+
+前提：微信已开通 ClawBot（微信「我 → 设置 → 插件 → 微信 ClawBot」有入口），Python 3.10+。
+
+## 安装
+```bash
+git clone https://github.com/hongxf-lucky/wechat-ilink-bridge.git
+cd wechat-ilink-bridge
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+venv/bin/python ilink_own.py qrcode   # 生成 bind-qr.png，微信扫一扫
+venv/bin/python ilink_own.py login    # 等扫码确认，凭证存 data/session.json
+venv/bin/python ilink_own.py health --probe
+```
 
 ## 结构
 - `ilink_own.py` — 极简客户端（标准库 + cryptography + qrcode）
@@ -20,11 +33,13 @@ venv/bin/python ilink_own.py qrcode        # 生成 bind-qr.png
 venv/bin/python ilink_own.py login 600     # 轮询扫码，confirmed 存 session
 venv/bin/python ilink_own.py poll          # 长轮询收消息（watch.sh 保活）
 venv/bin/python ilink_own.py send --text "你好" [--context-token <t>]
+echo "长文本走 stdin，自动按 1500 字分段" | venv/bin/python ilink_own.py send
 venv/bin/python ilink_own.py send-file --file <path>
 venv/bin/python ilink_own.py typing [--off]
-venv/bin/python ilink_own.py health
+venv/bin/python ilink_own.py health [--probe]   # --probe 主动探测 token，过期报 TOKEN_EXPIRED
 ```
 回复消息时带上 inbox 记录里的 `contextToken`；主动推送不带。
+入站消息按 msgId 去重（崩溃重拉不重复入队）；`inbox.jsonl` 超 5MB 自动归档。
 
 ## hook 接入（参照 QQ 桥）
 hook 每 5 秒运行 `watch.sh`；输出 `pending>0` 时唤醒 agent：
